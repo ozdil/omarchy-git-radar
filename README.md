@@ -1,45 +1,49 @@
 # Git Radar - Developer Commit and Multi-Repository Watchdog for Omarchy Linux
 
-[![Omarchy Verified Plugin](https://img.shields.io/badge/Omarchy-Verified_Plugin-22c55e?style=for-the-badge&logo=omarchy)](https://github.com/ozdil)
-
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy_Me_A_Coffee-Support_Development-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ozdil)
 
 ![Git Radar Preview](preview.png)
 
-Real-time multi-repository watchdog, dirty state detector, and developer pulse for Omarchy Linux.
+Real-time multi-repository watchdog, dirty state detector, and developer pulse for Omarchy Linux (compatible with Omarchy 4.6 / Qt 6.12).
 
-Author: Ozan Ozdil (ozdil)  
-License: MIT  
-Plugin ID: ozdil.git-radar
+- **Version:** `1.4.0`
+- **Author:** Ozan Özdil (ozdil)
+- **License:** MIT
+- **Plugin ID:** `ozdil.git-radar`
 
 ---
 
 ## Features
 
-- Developer Pulse: Continuously scans designated workspace directories and detects git repositories up to 3 directory levels deep.
-- Interactive Inspection Menus: Expand repository entries to view full branch status, commit hash, author, relative commit timestamp, and ahead/behind upstream tracking.
-- File-Level Inspection: Lists modified, untracked, deleted, and staged files with clean status indicators ([MOD], [NEW], [DEL], [STG]).
-- Filter Navigation: Switch between uncommitted repositories requiring attention and all tracked repositories across your workspace.
-- One-Click Launchers: Open your preferred terminal emulator (xdg-terminal-exec, foot, alacritty, kitty) or file manager (xdg-open) directly at the repository root.
-- Wayland Native Clipboard: Instantly copy repository root paths to the Wayland system clipboard (wl-copy / xclip) with instant toast feedback.
-- Keyboard Navigation: Seamless keyboard controls with cursor movement, toggle expand, refresh (r), toggle filter (f), launch terminal (t), open files (o), copy path (c), and imprint info (a).
-- Dynamic Bar Widget: Top bar icon dynamically highlights when dirty working trees or uncommitted files are present.
-- Theme Integration: Fully integrated with the active Omarchy color scheme and typography (JetBrainsMono Nerd Font standard).
-- Native Rust Engine: High-performance scanner executing within bounded memory limits and monotonic deadlines.
+- **Developer Pulse:** Scans designated workspace directories (`~/Projects`, `~/src`, `~/Documents/antigravity`, `~/.gemini/antigravity/scratch`, `~/.config/omarchy/plugins`) up to 3 directory levels deep (capped at 20 repositories and a 2.5s monotonic deadline).
+- **Horizontal & Vertical Bar Support:** Adapts cleanly to top/bottom bars (numeric dirty count badge) and left/right vertical bars (compact status dot using `root.barSize` and `root.vertical`).
+- **Interactive Inspection Menus:** Expand repository entries to view branch status, commit hash, author, relative commit timestamp, upstream ahead/behind counts, and repository path.
+- **File-Level Inspection:** Parses `git status --porcelain=v1 -z` to list modified, untracked, deleted, staged, renamed, and conflicted files (`[MOD]`, `[NEW]`, `[DEL]`, `[STG]`, `[REN]`, `[CNF]`).
+- **Filter Navigation:** Switch between uncommitted repositories requiring attention and all tracked repositories, with loading, empty, and error states.
+- **One-Click Launchers:** Open your preferred terminal emulator (`xdg-terminal-exec`, `foot`, `alacritty`, `kitty`) or file manager (`xdg-open --`) directly at the validated repository root.
+- **Wayland Native Clipboard:** Pipes repository paths over `stdin` to `wl-copy` (fallback: `xclip -selection clipboard`) with exit-code-verified toast feedback.
+- **Keyboard Navigation:** `j`/`k` (or arrow keys) to move, `Enter` to expand, `r` to refresh, `f` to toggle filter, `t` to open terminal, `o` to open files, `c` to copy path, `a` to toggle About, `Esc` to close.
+- **Theme Integration:** Uses qualified `Commons.Color.*` tokens and `Style`/`Util` helpers in the shell panel (zero hardcoded surface/text colors), plus reactive luminance-aware light/dark theming and `"JetBrainsMono Nerd Font"` in the standalone QML dashboard.
+- **Native Rust Engine:** Zero-panic release binary executing git subprocesses in isolated process groups with bounded memory caps and sanitized terminal/UI output.
 
 ---
 
-## Requirements
+## Dependencies
 
-- git
-- cargo and rustc (Rust toolchain, for building from source)
+| Dependency | Required | Purpose |
+| --- | --- | --- |
+| `git` | Yes | Repository inspection (`status`, `branch`, `rev-list`, `log`) |
+| `cargo` / `rustc` | Build | Compiling `gitradar-engine` from source |
+| `wl-clipboard` | Optional | Native Wayland clipboard copy (`wl-copy`) |
+| `xclip` | Optional | X11 clipboard fallback |
+| `xdg-utils` | Optional | Opening repository paths with `xdg-open` |
 
 ---
 
 ## Installation and Setup
 
 ### Why Building from Source is Required
-Under the Omarchy Linux Security Standards (AGENTS.md Rule 5.3), precompiled binaries are strictly forbidden from Git repositories to guarantee user system integrity. Therefore, the native engine must be compiled from source on your local machine after adding the plugin.
+Precompiled binaries are not committed to Git so you can verify and compile the native engine locally.
 
 ### Step 1: Add the Plugin to Omarchy
 ```bash
@@ -69,30 +73,47 @@ omarchy-restart-shell
 
 ---
 
-## CLI Usage
+## CLI & Launcher Usage
 
-The native scanner can be executed directly from the command line:
+The native scanner and launcher wrapper can be executed directly:
 
 ```bash
-# Run scanner and output formatted dashboard
-gitradar-engine
+# Toggle the Omarchy shell panel (falls back to standalone Quickshell window)
+./git-dashboard
 
-# Run status line output
+# Force the standalone Quickshell window
+./git-dashboard --standalone
+
+# Run the CLI table directly
+./git-dashboard --cli
+
+# Direct native engine commands
+gitradar-engine --scan
 gitradar-engine --status
-
-# Output machine-readable JSON for integration
 gitradar-engine --json
 ```
 
 ---
 
+## Removal
+
+1. Remove the `ozdil.git-radar` entry from `~/.config/omarchy/shell.json`.
+2. Remove the plugin directory:
+   ```bash
+   omarchy plugin remove ozdil.git-radar
+   ```
+   (or remove `~/.config/omarchy/plugins/ozdil.git-radar`).
+3. Reload the shell with `omarchy-restart-shell`.
+
+---
+
 ## Security and Architecture Standards
 
-Git Radar complies strictly with the Omarchy Linux Security Standards (AGENTS.md):
-- Argument Injection Prevention: All git commands are passed as discrete argument slices. User and directory inputs are validated and separated using the `--` delimiter.
-- Subprocess Isolation: Processes execute with strict monotonic deadlines and bounded buffer limits (64 KiB), preventing hangs on large repository trees.
-- Zero Mutable Runtime Execution: The engine never downloads or executes external scripts at runtime.
-- Plain Text UI: All dynamic output rendered in QML components utilizes `textFormat: Text.PlainText` to prevent markup and script injection.
+- **Path & Repository Validation:** Rejects empty paths, leading `-` names/arguments, control and bidi override characters, symlinked `.git` entries, and external `gitdir:` targets outside the repository root.
+- **Git Subprocess Isolation:** Runs `git` with `--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CEILING_DIRECTORIES`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `diff.external=`, `diff.guiExternal=`, `core.pager=cat`, `protocol.allow=never`, and `--` delimiters inside isolated process groups with strict monotonic deadlines and bounded output buffers.
+- **Clipboard & Terminal Safety:** Passes clipboard data exclusively through `stdin` (never command-line arguments) and strips ANSI CSI/OSC escape sequences, control characters, and Unicode bidi characters from displayed fields.
+- **Launcher Hardening:** Wrapper scripts reject loader/build-control environment variables before re-executing under `/usr/bin/env -i`, preserve required XDG/Wayland/Hyprland/Qt/locale variables, compute NUL-delimited SHA-256 source provenance hashes, and atomically update non-symlink binaries and provenance stamps.
+- **Plain Text UI:** Dynamic QML text elements use `textFormat: Text.PlainText` and validate external URLs against an `https://` allowlist pattern.
 
 ---
 

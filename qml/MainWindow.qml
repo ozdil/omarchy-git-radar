@@ -15,11 +15,17 @@ Item {
     property string filterMode: "all" // "all" or "dirty"
     property string searchQuery: ""
     property string expandedPath: ""
-    property string actionTarget: ""
+    property bool isLoading: false
+    property bool hasScanned: false
+    property bool scanHandled: false
+    property string scanError: ""
+    property string toastMessage: ""
+    property bool toastIsError: false
 
+    readonly property int maxJsonBytes: 262144
     readonly property string enginePath: {
-        var base = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "");
-        var parent = base.replace(/\/qml\/?$/, "");
+        var base = decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""));
+        var parent = base.replace(/\/qml\/?$/, "").replace(/\/$/, "");
         return parent + "/gitradar-engine";
     }
 
@@ -29,10 +35,11 @@ Item {
         var query = root.searchQuery.toLowerCase().trim();
         for (var i = 0; i < root.repos.length; i++) {
             var r = root.repos[i];
+            if (!r) continue;
             if (root.filterMode === "dirty" && !r.dirty) continue;
             if (query.length > 0) {
-                var nameMatch = (r.name || "").toLowerCase().indexOf(query) !== -1;
-                var branchMatch = (r.branch || "").toLowerCase().indexOf(query) !== -1;
+                var nameMatch = String(r.name || "").toLowerCase().indexOf(query) !== -1;
+                var branchMatch = String(r.branch || "").toLowerCase().indexOf(query) !== -1;
                 if (!nameMatch && !branchMatch) continue;
             }
             list.push(r);
@@ -41,41 +48,49 @@ Item {
     }
 
     function refresh() {
-        if (!scanProc.running) {
-            scanWatchdog.restart();
-            scanProc.running = true;
-        }
+        if (scanProc.running) return;
+        root.isLoading = true;
+        root.scanHandled = false;
+        scanWatchdog.restart();
+        scanProc.command = [root.enginePath, "--json"];
+        scanProc.running = true;
     }
 
-    property string toastMessage: ""
-
-    function showToast(msg) {
+    function showToast(msg, isError) {
         root.toastMessage = msg;
+        root.toastIsError = Boolean(isError);
         toastTimer.restart();
     }
 
     function openTerminal(path) {
-        root.actionTarget = path;
+        if (!path || termProc.running) return;
+        termWatchdog.restart();
+        termProc.command = [root.enginePath, "--open-terminal", path];
         termProc.running = true;
     }
 
     function openFileManager(path) {
-        root.actionTarget = path;
+        if (!path || filesProc.running) return;
+        filesWatchdog.restart();
+        filesProc.command = [root.enginePath, "--open-files", path];
         filesProc.running = true;
     }
 
     function copyPath(path) {
-        if (!path) return;
-        root.actionTarget = path;
+        if (!path || copyProc.running) return;
+        copyWatchdog.restart();
+        copyProc.command = [root.enginePath, "--copy-path", path];
         copyProc.running = true;
-        root.showToast("Path copied to clipboard");
     }
 
     Timer {
         id: toastTimer
         interval: 2200
         repeat: false
-        onTriggered: root.toastMessage = ""
+        onTriggered: {
+            root.toastMessage = "";
+            root.toastIsError = false;
+        }
     }
 
     Timer {
@@ -87,25 +102,84 @@ Item {
                 scanProc.running = false;
                 scanProc.kill();
             }
+            root.isLoading = false;
+            root.hasScanned = true;
+            root.scanHandled = true;
+            root.scanError = "Repository scan timed out.";
+        }
+    }
+
+    Timer {
+        id: copyWatchdog
+        interval: 3000
+        repeat: false
+        onTriggered: {
+            if (copyProc.running) {
+                copyProc.running = false;
+                copyProc.kill();
+                root.showToast("Clipboard copy timed out", true);
+            }
+        }
+    }
+
+    Timer {
+        id: termWatchdog
+        interval: 3000
+        repeat: false
+        onTriggered: {
+            if (termProc.running) {
+                termProc.running = false;
+                termProc.kill();
+            }
+        }
+    }
+
+    Timer {
+        id: filesWatchdog
+        interval: 3000
+        repeat: false
+        onTriggered: {
+            if (filesProc.running) {
+                filesProc.running = false;
+                filesProc.kill();
+            }
         }
     }
 
     Process {
         id: scanProc
-        command: [root.enginePath, "--json"]
-        onExited: scanWatchdog.stop()
+        onExited: function(exitCode) {
+            scanWatchdog.stop();
+            root.isLoading = false;
+            if (!root.scanHandled && exitCode !== 0) {
+                root.hasScanned = true;
+                root.scanError = "Engine binary missing or failed (exit " + exitCode + ").";
+            }
+        }
         stdout: StdioCollector {
             waitForEnd: true
             onStreamFinished: {
                 scanWatchdog.stop();
+                root.isLoading = false;
+                root.hasScanned = true;
+                var raw = String(text || "");
+                if (raw.trim() === "") return;
+                if (raw.length > root.maxJsonBytes) {
+                    root.scanHandled = true;
+                    root.scanError = "Scanner output exceeded size limit.";
+                    return;
+                }
                 try {
-                    var data = JSON.parse(text || "{}");
+                    var data = JSON.parse(raw);
+                    root.scanHandled = true;
+                    root.scanError = "";
                     root.totalRepos = Number(data.total_repos) || 0;
                     root.dirtyRepos = Number(data.dirty_repos) || 0;
                     root.totalModified = Number(data.total_modified) || 0;
-                    root.repos = data.repos || [];
-                } catch(e) {
-                    console.warn("Failed to parse git radar json:", e);
+                    root.repos = Array.isArray(data.repos) ? data.repos : [];
+                } catch (e) {
+                    root.scanHandled = true;
+                    root.scanError = "Failed to parse scanner output.";
                 }
             }
         }
@@ -113,20 +187,41 @@ Item {
 
     Process {
         id: copyProc
-        command: [root.enginePath, "--copy-path", root.actionTarget]
+        onExited: function(exitCode) {
+            copyWatchdog.stop();
+            if (exitCode === 0) root.showToast("Path copied to clipboard", false);
+            else root.showToast("Failed to copy path to clipboard", true);
+        }
     }
 
     Process {
         id: termProc
-        command: [root.enginePath, "--open-terminal", root.actionTarget]
+        onExited: function(exitCode) {
+            termWatchdog.stop();
+            if (exitCode !== 0) root.showToast("Failed to open terminal", true);
+        }
     }
 
     Process {
         id: filesProc
-        command: [root.enginePath, "--open-files", root.actionTarget]
+        onExited: function(exitCode) {
+            filesWatchdog.stop();
+            if (exitCode !== 0) root.showToast("Failed to open file manager", true);
+        }
     }
 
     Component.onCompleted: refresh()
+    Component.onDestruction: {
+        scanWatchdog.stop();
+        copyWatchdog.stop();
+        termWatchdog.stop();
+        filesWatchdog.stop();
+        toastTimer.stop();
+        if (scanProc.running) { scanProc.running = false; scanProc.kill(); }
+        if (copyProc.running) { copyProc.running = false; copyProc.kill(); }
+        if (termProc.running) { termProc.running = false; termProc.kill(); }
+        if (filesProc.running) { filesProc.running = false; filesProc.kill(); }
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -149,6 +244,7 @@ Item {
                 spacing: 12
 
                 Text {
+                    textFormat: Text.PlainText
                     text: Theme.iconGit
                     font.family: Theme.iconFont
                     font.pixelSize: 22
@@ -156,23 +252,30 @@ Item {
                 }
 
                 ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
                     spacing: 2
+
                     Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: "GIT RADAR"
                         font.family: Theme.fontFamily
                         font.pixelSize: 15
                         font.bold: true
                         color: Theme.textMain
+                        elide: Text.ElideRight
                     }
                     Text {
+                        Layout.fillWidth: true
+                        textFormat: Text.PlainText
                         text: "Repository Tracker & Workspace Activity Radar"
                         font.family: Theme.fontFamily
                         font.pixelSize: 11
                         color: Theme.textMuted
+                        elide: Text.ElideRight
                     }
                 }
-
-                Item { Layout.fillWidth: true }
 
                 // Quick Stat Chips
                 Rectangle {
@@ -189,6 +292,7 @@ Item {
                         spacing: 10
 
                         Text {
+                            textFormat: Text.PlainText
                             text: root.totalRepos + " Repos"
                             font.family: Theme.monoFont
                             font.pixelSize: 11
@@ -196,6 +300,7 @@ Item {
                         }
                         Rectangle { width: 1; height: 14; color: Theme.border }
                         Text {
+                            textFormat: Text.PlainText
                             text: root.dirtyRepos + " Modified"
                             font.family: Theme.monoFont
                             font.pixelSize: 11
@@ -204,6 +309,7 @@ Item {
                         }
                         Rectangle { width: 1; height: 14; color: Theme.border }
                         Text {
+                            textFormat: Text.PlainText
                             text: root.totalModified + " Files"
                             font.family: Theme.monoFont
                             font.pixelSize: 11
@@ -220,9 +326,11 @@ Item {
                     color: refreshArea.containsMouse ? Theme.bgCardHover : Theme.bgCard
                     border.color: Theme.border
                     border.width: 1
+                    opacity: root.isLoading ? 0.6 : 1.0
 
                     Text {
                         anchors.centerIn: parent
+                        textFormat: Text.PlainText
                         text: Theme.iconRefresh
                         font.family: Theme.iconFont
                         font.pixelSize: 14
@@ -232,6 +340,7 @@ Item {
                     MouseArea {
                         id: refreshArea
                         anchors.fill: parent
+                        enabled: !root.isLoading
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: root.refresh()
@@ -260,12 +369,15 @@ Item {
                     spacing: 4
 
                     Rectangle {
-                        width: 90
+                        implicitWidth: Math.max(88, allTabLabel.implicitWidth + 20)
                         height: 26
                         radius: Theme.radiusSm
                         color: root.filterMode === "all" ? Theme.bgCardHover : "transparent"
+
                         Text {
+                            id: allTabLabel
                             anchors.centerIn: parent
+                            textFormat: Text.PlainText
                             text: "All (" + root.totalRepos + ")"
                             font.family: Theme.fontFamily
                             font.pixelSize: 11
@@ -280,17 +392,22 @@ Item {
                     }
 
                     Rectangle {
-                        width: 110
+                        implicitWidth: Math.max(100, dirtyTabLabel.implicitWidth + 20)
                         height: 26
                         radius: Theme.radiusSm
                         color: root.filterMode === "dirty" ? Theme.bgCardHover : "transparent"
+
                         Text {
+                            id: dirtyTabLabel
                             anchors.centerIn: parent
+                            textFormat: Text.PlainText
                             text: "Dirty (" + root.dirtyRepos + ")"
                             font.family: Theme.fontFamily
                             font.pixelSize: 11
                             font.bold: root.filterMode === "dirty"
-                            color: root.filterMode === "dirty" ? (root.dirtyRepos > 0 ? Theme.accentWarning : Theme.textMain) : Theme.textMuted
+                            color: root.filterMode === "dirty"
+                                ? (root.dirtyRepos > 0 ? Theme.accentWarning : Theme.textMain)
+                                : Theme.textMuted
                         }
                         MouseArea {
                             anchors.fill: parent
@@ -304,6 +421,7 @@ Item {
             // Search Bar
             Rectangle {
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 height: 34
                 radius: Theme.radiusSm
                 color: Theme.bgSurface
@@ -317,6 +435,7 @@ Item {
                     spacing: 8
 
                     Text {
+                        textFormat: Text.PlainText
                         text: Theme.iconSearch
                         font.family: Theme.iconFont
                         font.pixelSize: 13
@@ -326,19 +445,23 @@ Item {
                     TextInput {
                         id: searchInput
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         font.family: Theme.fontFamily
                         font.pixelSize: 12
                         color: Theme.textMain
                         clip: true
                         onTextChanged: root.searchQuery = text
+                        Keys.onEscapePressed: searchInput.text = ""
 
                         Text {
                             anchors.fill: parent
+                            textFormat: Text.PlainText
                             text: "Filter repositories by name or branch..."
                             font.family: Theme.fontFamily
                             font.pixelSize: 12
                             color: Theme.textDim
                             visible: !searchInput.text && !searchInput.activeFocus
+                            elide: Text.ElideRight
                         }
                     }
                 }
@@ -360,22 +483,38 @@ Item {
                 anchors.fill: parent
                 anchors.margins: 8
                 spacing: 8
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
                 model: root.displayRepos
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
                 delegate: Rectangle {
                     id: repoCard
-                    width: repoListView.width
-                    height: expanded ? (headerRow.height + fileListCol.height + 28) : 52
-                    radius: Theme.radiusSm
-                    color: modelData.dirty ? (cardHover.containsMouse ? Theme.bgCardHover : Theme.bgCard) : (cardHover.containsMouse ? Theme.bgCard : "transparent")
-                    border.color: modelData.dirty ? Theme.borderLight : Theme.border
-                    border.width: 1
-
-                    property bool expanded: root.expandedPath === modelData.path
-
-                    Behavior on height {
-                        NumberAnimation { duration: 120 }
+                    required property var modelData
+                    readonly property var repo: modelData
+                    readonly property string repoPath: repo ? String(repo.path || "") : ""
+                    readonly property string repoName: repo ? String(repo.name || "") : ""
+                    readonly property string repoBranch: repo ? String(repo.branch || "HEAD") : "HEAD"
+                    readonly property bool isDirty: repo ? Boolean(repo.dirty) : false
+                    readonly property string commitText: {
+                        if (!repo) return "";
+                        var c = String(repo.last_commit || "");
+                        var t = String(repo.last_commit_time || "");
+                        return t !== "" ? (c + " (" + t + ")") : c;
                     }
+                    readonly property var modFiles: repo && Array.isArray(repo.modified_files) ? repo.modified_files : []
+                    property bool expanded: root.expandedPath === repoPath
+
+                    width: repoListView.width
+                    implicitHeight: expanded ? (cardLayout.implicitHeight + 24) : 52
+                    height: implicitHeight
+                    radius: Theme.radiusSm
+                    clip: true
+                    color: isDirty
+                        ? (cardHover.containsMouse ? Theme.bgCardHover : Theme.bgCard)
+                        : (cardHover.containsMouse ? Theme.bgCard : "transparent")
+                    border.color: isDirty ? Theme.borderLight : Theme.border
+                    border.width: 1
 
                     MouseArea {
                         id: cardHover
@@ -383,12 +522,15 @@ Item {
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
-                            root.expandedPath = (root.expandedPath === modelData.path ? "" : modelData.path);
+                            root.expandedPath = (root.expandedPath === repoCard.repoPath ? "" : repoCard.repoPath);
                         }
                     }
 
                     ColumnLayout {
-                        anchors.fill: parent
+                        id: cardLayout
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
                         anchors.margins: 12
                         spacing: 8
 
@@ -399,44 +541,59 @@ Item {
                             spacing: 12
 
                             Text {
-                                text: modelData.dirty ? Theme.iconAlert : Theme.iconClean
+                                textFormat: Text.PlainText
+                                text: repoCard.isDirty ? Theme.iconAlert : Theme.iconClean
                                 font.family: Theme.iconFont
                                 font.pixelSize: 14
-                                color: modelData.dirty ? Theme.accentWarning : Theme.accentSuccess
+                                color: repoCard.isDirty ? Theme.accentWarning : Theme.accentSuccess
                             }
 
                             Text {
-                                text: modelData.name || ""
+                                Layout.maximumWidth: 220
+                                textFormat: Text.PlainText
+                                text: repoCard.repoName
                                 font.family: Theme.monoFont
                                 font.pixelSize: 13
                                 font.bold: true
                                 color: Theme.textMain
+                                elide: Text.ElideRight
                             }
 
                             // Branch Badge
                             Rectangle {
                                 height: 20
-                                implicitWidth: branchText.implicitWidth + 12
+                                implicitWidth: Math.min(160, branchIconText.implicitWidth + branchNameText.implicitWidth + 20)
                                 radius: 3
                                 color: Theme.bgDark
                                 border.color: Theme.border
                                 border.width: 1
+                                clip: true
 
                                 RowLayout {
-                                    anchors.centerIn: parent
+                                    id: branchRow
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 6
+                                    anchors.rightMargin: 6
                                     spacing: 4
+
                                     Text {
+                                        id: branchIconText
+                                        textFormat: Text.PlainText
                                         text: Theme.iconBranch
                                         font.family: Theme.iconFont
                                         font.pixelSize: 10
                                         color: Theme.accent
                                     }
                                     Text {
-                                        id: branchText
-                                        text: modelData.branch || "unknown"
+                                        id: branchNameText
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        textFormat: Text.PlainText
+                                        text: repoCard.repoBranch
                                         font.family: Theme.monoFont
                                         font.pixelSize: 10
                                         color: Theme.textMain
+                                        elide: Text.ElideRight
                                     }
                                 }
                             }
@@ -444,7 +601,9 @@ Item {
                             // Commit Info
                             Text {
                                 Layout.fillWidth: true
-                                text: (modelData.last_commit || "") + " (" + (modelData.last_commit_time || "") + ")"
+                                Layout.minimumWidth: 0
+                                textFormat: Text.PlainText
+                                text: repoCard.commitText
                                 font.family: Theme.fontFamily
                                 font.pixelSize: 11
                                 color: Theme.textMuted
@@ -462,6 +621,7 @@ Item {
 
                                 Text {
                                     anchors.centerIn: parent
+                                    textFormat: Text.PlainText
                                     text: Theme.iconTerminal
                                     font.family: Theme.iconFont
                                     font.pixelSize: 12
@@ -473,7 +633,7 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.openTerminal(modelData.path)
+                                    onClicked: root.openTerminal(repoCard.repoPath)
                                 }
                             }
 
@@ -488,6 +648,7 @@ Item {
 
                                 Text {
                                     anchors.centerIn: parent
+                                    textFormat: Text.PlainText
                                     text: Theme.iconFolder
                                     font.family: Theme.iconFont
                                     font.pixelSize: 12
@@ -499,7 +660,7 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.openFileManager(modelData.path)
+                                    onClicked: root.openFileManager(repoCard.repoPath)
                                 }
                             }
 
@@ -514,6 +675,7 @@ Item {
 
                                 Text {
                                     anchors.centerIn: parent
+                                    textFormat: Text.PlainText
                                     text: Theme.iconCopy
                                     font.family: Theme.iconFont
                                     font.pixelSize: 12
@@ -525,7 +687,7 @@ Item {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.copyPath(modelData.path)
+                                    onClicked: root.copyPath(repoCard.repoPath)
                                 }
                             }
                         }
@@ -543,24 +705,46 @@ Item {
                                 color: Theme.border
                             }
 
+                            Text {
+                                Layout.fillWidth: true
+                                textFormat: Text.PlainText
+                                text: "Path: " + repoCard.repoPath
+                                font.family: Theme.monoFont
+                                font.pixelSize: 11
+                                color: Theme.textMuted
+                                elide: Text.ElideMiddle
+                            }
+
                             Repeater {
-                                model: modelData.modified_files || []
+                                model: repoCard.modFiles
                                 delegate: RowLayout {
+                                    required property var modelData
+                                    readonly property string entry: String(modelData || "")
+                                    readonly property bool isNew: entry.indexOf("[NEW]") === 0
+                                    readonly property bool isDel: entry.indexOf("[DEL]") === 0 || entry.indexOf("[CNF]") === 0
+                                    readonly property bool isStg: entry.indexOf("[STG]") === 0 || entry.indexOf("[ADD]") === 0
                                     Layout.fillWidth: true
                                     spacing: 8
 
                                     Text {
+                                        textFormat: Text.PlainText
                                         text: Theme.iconDiff
                                         font.family: Theme.iconFont
                                         font.pixelSize: 11
-                                        color: modelData.indexOf("[NEW]") === 0 ? Theme.accentSuccess : Theme.accentWarning
+                                        color: isDel
+                                            ? Theme.accentDanger
+                                            : (isStg ? Theme.accentSuccess : (isNew ? Theme.accent : Theme.accentWarning))
                                     }
 
                                     Text {
-                                        text: modelData
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        textFormat: Text.PlainText
+                                        text: entry
                                         font.family: Theme.monoFont
                                         font.pixelSize: 11
                                         color: Theme.textMain
+                                        elide: Text.ElideRight
                                     }
                                 }
                             }
@@ -568,14 +752,26 @@ Item {
                     }
                 }
 
-                // Empty State
+                // Loading / Error / Empty State
                 Text {
                     anchors.centerIn: parent
+                    width: parent.width - 32
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
                     visible: root.displayRepos.length === 0
-                    text: root.filterMode === "dirty" ? "No modified repositories detected - all workspaces clean." : "No repositories matching search criteria."
+                    text: (!root.hasScanned && root.isLoading)
+                        ? "Scanning workspace repositories..."
+                        : (root.scanError !== ""
+                            ? ("Error: " + root.scanError)
+                            : (root.totalRepos === 0
+                                ? "No Git repositories detected in configured workspace directories."
+                                : (root.filterMode === "dirty" && root.searchQuery.trim() === ""
+                                    ? "No modified repositories detected - all workspaces clean."
+                                    : "No repositories matching search criteria.")))
                     font.family: Theme.fontFamily
                     font.pixelSize: 13
-                    color: Theme.textMuted
+                    color: root.scanError !== "" ? Theme.accentDanger : Theme.textMuted
                 }
             }
         }
@@ -589,31 +785,39 @@ Item {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 24
         anchors.horizontalCenter: parent.horizontalCenter
-        implicitWidth: toastText.implicitWidth + 32
+        width: Math.min(parent.width - 32, toastIcon.implicitWidth + toastText.implicitWidth + 40)
         implicitHeight: 34
         radius: Theme.radiusSm
-        color: Qt.rgba(0.08, 0.08, 0.12, 0.95)
-        border.color: Theme.accent
+        color: Theme.bgCard
+        border.color: root.toastIsError ? Theme.accentDanger : Theme.accent
         border.width: 1
 
         RowLayout {
-            anchors.centerIn: parent
+            anchors.fill: parent
+            anchors.leftMargin: 12
+            anchors.rightMargin: 12
             spacing: 8
 
             Text {
-                text: Theme.iconCheck
+                id: toastIcon
+                textFormat: Text.PlainText
+                text: root.toastIsError ? Theme.iconAlert : Theme.iconCheck
                 font.family: Theme.iconFont
                 font.pixelSize: 12
-                color: Theme.accentSuccess
+                color: root.toastIsError ? Theme.accentDanger : Theme.accentSuccess
             }
 
             Text {
                 id: toastText
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                textFormat: Text.PlainText
                 text: root.toastMessage
                 font.family: Theme.fontFamily
                 font.pixelSize: 12
                 font.bold: true
                 color: Theme.textMain
+                elide: Text.ElideRight
             }
         }
     }

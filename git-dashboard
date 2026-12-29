@@ -1,36 +1,89 @@
 #!/bin/bash -p
 set -euo pipefail
 
-# Immediate rejection of loader injection
-if [ -n "${LD_PRELOAD:-}" ] || [ -n "${LD_LIBRARY_PATH:-}" ]; then
-    echo "Security Error: Prohibited loader control variable detected" >&2
-    exit 1
-fi
-
-# Re-exec through fixed trusted shell under sanitized environment (/usr/bin/env -i)
-if [ "${GITRADAR_SECURE_ENV:-0}" != "1" ]; then
-    exec /usr/bin/env -i \
-        PATH="/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin" \
-        HOME="${HOME}" \
-        USER="${USER:-$(/usr/bin/id -un 2>/dev/null || echo "user")}" \
-        LANG="${LANG:-C.UTF-8}" \
-        LC_ALL="${LC_ALL:-C.UTF-8}" \
-        DISPLAY="${DISPLAY:-}" \
-        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
-        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u 2>/dev/null || echo 1000)}" \
-        XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}" \
-        XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}" \
-        GITRADAR_SECURE_ENV=1 \
-        /bin/bash -p "$0" "$@"
-fi
-
-# Reject unexpected build and loader controls before building or launching
-for var in LD_PRELOAD LD_LIBRARY_PATH RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_HOME BASH_ENV ENV; do
+# Immediate rejection of loader and build control injection before re-exec
+for var in LD_PRELOAD LD_LIBRARY_PATH RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS BASH_ENV ENV; do
     if [ -n "${!var+x}" ]; then
         echo "Security Error: Prohibited build/loader control variable detected: ${var}" >&2
         exit 1
     fi
 done
+
+if [[ -z "${HOME:-}" || "${HOME}" != /* ]]; then
+    echo "Security Error: HOME must be a valid absolute path" >&2
+    exit 1
+fi
+
+# Re-exec through fixed trusted shell under sanitized environment (/usr/bin/env -i)
+if [ "${GITRADAR_SECURE_ENV:-0}" != "1" ]; then
+    UID_NUM="$(/usr/bin/id -u 2>/dev/null || echo 1000)"
+    USER_NAME="${USER:-$(/usr/bin/id -un 2>/dev/null || echo user)}"
+    env_args=(
+        "PATH=/usr/bin:/bin:${HOME}/.local/bin:${HOME}/.cargo/bin"
+        "HOME=${HOME}"
+        "USER=${USER_NAME}"
+        "LANG=${LANG:-C.UTF-8}"
+        "LC_ALL=${LC_ALL:-C.UTF-8}"
+        "XDG_STATE_HOME=${XDG_STATE_HOME:-${HOME}/.local/state}"
+        "XDG_DATA_HOME=${XDG_DATA_HOME:-${HOME}/.local/share}"
+        "XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}"
+        "XDG_CACHE_HOME=${XDG_CACHE_HOME:-${HOME}/.cache}"
+        "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/${UID_NUM}}"
+        "GITRADAR_SECURE_ENV=1"
+    )
+    for opt_var in \
+        OMARCHY_PATH \
+        WAYLAND_DISPLAY \
+        DISPLAY \
+        DBUS_SESSION_BUS_ADDRESS \
+        XDG_CURRENT_DESKTOP \
+        XDG_SESSION_TYPE \
+        HYPRLAND_INSTANCE_SIGNATURE \
+        QT_QPA_PLATFORM; do
+        if [[ -n "${!opt_var+x}" ]]; then
+            env_args+=("${opt_var}=${!opt_var}")
+        fi
+    done
+    exec /usr/bin/env -i "${env_args[@]}" /bin/bash -p "$0" "$@"
+fi
+
+DIR="$(/usr/bin/dirname -- "$(/usr/bin/realpath -- "${BASH_SOURCE[0]}")")"
+BIN="${DIR}/gitradar-engine"
+STAMP="${DIR}/.engine-provenance"
+QML_SHELL="${DIR}/qml/shell.qml"
+
+# Parse wrapper mode flags before passing remaining arguments through
+MODE="auto"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --cli)
+            MODE="cli"
+            shift
+            ;;
+        --standalone)
+            MODE="standalone"
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# Resolve trusted omarchy-shell binary (check /usr/bin and validated OMARCHY_PATH/bin)
+OMARCHY_SHELL_BIN=""
+if [[ -x /usr/bin/omarchy-shell && ! -L /usr/bin/omarchy-shell ]]; then
+    OMARCHY_SHELL_BIN="/usr/bin/omarchy-shell"
+elif [[ -n "${OMARCHY_PATH:-}" && "${OMARCHY_PATH}" == /* && "${OMARCHY_PATH}" != *"/../"* && "${OMARCHY_PATH}" != *$'\n'* && "${OMARCHY_PATH}" != *$'\r'* ]]; then
+    CAND="${OMARCHY_PATH%/}/bin/omarchy-shell"
+    if [[ -x "${CAND}" ]]; then
+        OMARCHY_SHELL_BIN="${CAND}"
+    fi
+fi
 
 # Resolve trusted quickshell binary
 QUICKSHELL_BIN=""
@@ -42,24 +95,41 @@ elif [[ -x "${HOME}/.local/bin/quickshell" ]]; then
     QUICKSHELL_BIN="${HOME}/.local/bin/quickshell"
 fi
 
-# Prefer native Quickshell standalone UI if available
-if [[ "${1:-}" != "--cli" && -n "${QUICKSHELL_BIN}" ]]; then
-    if "${QUICKSHELL_BIN}" ipc call ozdil.git-radar toggle >/dev/null 2>&1; then
-        exit 0
+if [[ "${MODE}" == "auto" ]]; then
+    if [[ -n "${OMARCHY_SHELL_BIN}" ]]; then
+        if "${OMARCHY_SHELL_BIN}" ozdil.git-radar toggle >/dev/null 2>&1; then
+            exit 0
+        fi
     fi
-    QML_SHELL="${DIR}/qml/shell.qml"
-    if [[ -f "${QML_SHELL}" ]]; then
-        exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
+    if [[ -n "${QUICKSHELL_BIN}" ]]; then
+        if "${QUICKSHELL_BIN}" ipc call ozdil.git-radar toggle >/dev/null 2>&1; then
+            exit 0
+        fi
+        if [[ -f "${QML_SHELL}" && ! -L "${QML_SHELL}" ]]; then
+            exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
+        fi
     fi
+elif [[ "${MODE}" == "standalone" ]]; then
+    if [[ -z "${QUICKSHELL_BIN}" ]]; then
+        echo "Error: quickshell binary not found for --standalone mode" >&2
+        exit 1
+    fi
+    if [[ ! -f "${QML_SHELL}" || -L "${QML_SHELL}" ]]; then
+        echo "Error: Standalone shell entry point missing: ${QML_SHELL}" >&2
+        exit 1
+    fi
+    exec "${QUICKSHELL_BIN}" -p "${QML_SHELL}"
 fi
 
-if [[ "${1:-}" == "--cli" ]]; then
-    shift
+# Allow read-only system package installs where source tree is omitted
+if [[ "${DIR}" == "/usr/share/omarchy/plugins/ozdil.git-radar" && ! -e "${DIR}/Cargo.toml" && ! -w "${DIR}" && ! -L "${BIN}" && -x "${BIN}" ]]; then
+    "${BIN}" "$@"
+    if [[ -t 0 && -t 1 ]]; then
+        echo ""
+        read -r -p "Press Enter to exit..." || true
+    fi
+    exit 0
 fi
-
-DIR="$(cd "$(/usr/bin/dirname "$(/usr/bin/realpath "${BASH_SOURCE[0]}")")" && /usr/bin/pwd)"
-BIN="${DIR}/gitradar-engine"
-STAMP="${DIR}/.engine-provenance"
 
 # Resolve trusted cargo binary
 CARGO_BIN=""
@@ -69,19 +139,25 @@ elif [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
     CARGO_BIN="${HOME}/.cargo/bin/cargo"
 fi
 
-# Calculate expected source tree provenance hash (manifests, lockfile, and all Rust source files)
-SOURCE_HASH=""
-if [[ -d "${DIR}/src" && -f "${DIR}/Cargo.toml" && -f "${DIR}/Cargo.lock" ]]; then
-    SOURCE_HASH="$(/usr/bin/find "${DIR}/src" "${DIR}/Cargo.toml" "${DIR}/Cargo.lock" -type f 2>/dev/null | /usr/bin/sort | /usr/bin/xargs /usr/bin/sha256sum 2>/dev/null | /usr/bin/sha256sum | /usr/bin/awk '{print $1}')"
-fi
+compute_source_hash() {
+    if [[ -d "${DIR}/src" && -f "${DIR}/Cargo.toml" && -f "${DIR}/Cargo.lock" ]]; then
+        /usr/bin/find "${DIR}/src" "${DIR}/Cargo.toml" "${DIR}/Cargo.lock" -type f -print0 2>/dev/null \
+            | LC_ALL=C /usr/bin/sort -z \
+            | /usr/bin/xargs -0 /usr/bin/sha256sum 2>/dev/null \
+            | /usr/bin/sha256sum \
+            | /usr/bin/awk '{print $1}'
+    fi
+}
+
+SOURCE_HASH="$(compute_source_hash || true)"
 
 NEEDS_BUILD=1
-if [[ -x "${BIN}" && -n "${SOURCE_HASH}" && -f "${STAMP}" ]]; then
+if [[ ! -L "${BIN}" && -x "${BIN}" && -n "${SOURCE_HASH}" && -f "${STAMP}" && ! -L "${STAMP}" ]]; then
     STORED_SRC=""
     STORED_BIN=""
     read -r STORED_SRC STORED_BIN < "${STAMP}" 2>/dev/null || true
-    if [[ "${STORED_SRC}" == "${SOURCE_HASH}" && -n "${STORED_BIN}" ]]; then
-        CURRENT_BIN_HASH="$(/usr/bin/sha256sum "${BIN}" 2>/dev/null | /usr/bin/awk '{print $1}')"
+    if [[ "${STORED_SRC}" =~ ^[0-9a-f]{64}$ && "${STORED_BIN}" =~ ^[0-9a-f]{64}$ && "${STORED_SRC}" == "${SOURCE_HASH}" ]]; then
+        CURRENT_BIN_HASH="$(/usr/bin/sha256sum -- "${BIN}" 2>/dev/null | /usr/bin/awk '{print $1}')"
         if [[ "${CURRENT_BIN_HASH}" == "${STORED_BIN}" ]]; then
             NEEDS_BUILD=0
         fi
@@ -91,32 +167,59 @@ fi
 if [[ "${NEEDS_BUILD}" -eq 1 && -n "${CARGO_BIN}" && -f "${DIR}/Cargo.toml" ]]; then
     echo "Building gitradar-engine from source..." >&2
     TMP_BUILD_DIR="$(/usr/bin/mktemp -d -t gitradar-build.XXXXXX)"
+    TMP_BIN=""
+    TMP_STAMP=""
     cleanup() {
-        /usr/bin/rm -rf "${TMP_BUILD_DIR}"
+        if [[ -n "${TMP_BUILD_DIR:-}" ]]; then
+            /usr/bin/rm -rf -- "${TMP_BUILD_DIR}"
+        fi
+        if [[ -n "${TMP_BIN:-}" ]]; then
+            /usr/bin/rm -f -- "${TMP_BIN}"
+        fi
+        if [[ -n "${TMP_STAMP:-}" ]]; then
+            /usr/bin/rm -f -- "${TMP_STAMP}"
+        fi
     }
     trap cleanup EXIT
-    if (cd "${DIR}" && "${CARGO_BIN}" build --release --locked --target-dir "${TMP_BUILD_DIR}") >&2; then
-        if /usr/bin/install -m 755 "${TMP_BUILD_DIR}/release/gitradar-engine" "${BIN}" >&2; then
-            NEW_BIN_HASH="$(/usr/bin/sha256sum "${BIN}" 2>/dev/null | /usr/bin/awk '{print $1}')"
-            if [[ -n "${SOURCE_HASH}" && -n "${NEW_BIN_HASH}" ]]; then
-                echo "${SOURCE_HASH} ${NEW_BIN_HASH}" > "${STAMP}" 2>/dev/null || true
+    if (cd -- "${DIR}" && "${CARGO_BIN}" build --release --locked --target-dir "${TMP_BUILD_DIR}") >&2; then
+        TMP_BIN="$(/usr/bin/mktemp -- "${DIR}/.gitradar-engine.XXXXXX")"
+        if /usr/bin/install -m 755 -- "${TMP_BUILD_DIR}/release/gitradar-engine" "${TMP_BIN}" >&2; then
+            if [[ -L "${BIN}" ]]; then
+                echo "Security Error: Refusing to replace symlinked binary: ${BIN}" >&2
+                exit 1
+            fi
+            /usr/bin/mv -f -- "${TMP_BIN}" "${BIN}"
+            TMP_BIN=""
+            NEW_BIN_HASH="$(/usr/bin/sha256sum -- "${BIN}" 2>/dev/null | /usr/bin/awk '{print $1}')"
+            if [[ "${SOURCE_HASH}" =~ ^[0-9a-f]{64}$ && "${NEW_BIN_HASH}" =~ ^[0-9a-f]{64}$ ]]; then
+                if [[ -L "${STAMP}" ]]; then
+                    echo "Security Error: Refusing to replace symlinked provenance stamp: ${STAMP}" >&2
+                    exit 1
+                fi
+                TMP_STAMP="$(/usr/bin/mktemp -- "${DIR}/.engine-provenance.XXXXXX")"
+                printf '%s %s\n' "${SOURCE_HASH}" "${NEW_BIN_HASH}" > "${TMP_STAMP}"
+                /usr/bin/chmod 600 -- "${TMP_STAMP}"
+                /usr/bin/mv -f -- "${TMP_STAMP}" "${STAMP}"
+                TMP_STAMP=""
             fi
         fi
     fi
+    cleanup
+    trap - EXIT
 fi
 
-# Fail-closed execution gate: require verified source identity, binary existence, and digest binding
-if [[ -z "${SOURCE_HASH}" ]]; then
+# Fail-closed execution gate: require verified source identity, non-symlink binary, and digest binding
+if [[ ! "${SOURCE_HASH}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "Security Error: Source identity could not be computed" >&2
     exit 1
 fi
 
-if [[ ! -x "${BIN}" ]]; then
+if [[ -L "${BIN}" || ! -x "${BIN}" ]]; then
     echo "Engine binary not found or not executable. Please run 'cargo build --release --locked' in ${DIR}" >&2
     exit 1
 fi
 
-if [[ ! -f "${STAMP}" ]]; then
+if [[ -L "${STAMP}" || ! -f "${STAMP}" ]]; then
     echo "Security Error: Engine provenance stamp missing" >&2
     exit 1
 fi
@@ -125,19 +228,22 @@ STORED_SRC=""
 STORED_BIN=""
 read -r STORED_SRC STORED_BIN < "${STAMP}" 2>/dev/null || true
 
-if [[ "${STORED_SRC}" != "${SOURCE_HASH}" ]]; then
+if [[ ! "${STORED_SRC}" =~ ^[0-9a-f]{64}$ || "${STORED_SRC}" != "${SOURCE_HASH}" ]]; then
     echo "Security Error: Engine source provenance mismatch" >&2
     exit 1
 fi
 
-CURRENT_BIN_HASH="$(/usr/bin/sha256sum "${BIN}" 2>/dev/null | /usr/bin/awk '{print $1}')"
-if [[ -z "${CURRENT_BIN_HASH}" || "${CURRENT_BIN_HASH}" != "${STORED_BIN}" ]]; then
+CURRENT_BIN_HASH="$(/usr/bin/sha256sum -- "${BIN}" 2>/dev/null | /usr/bin/awk '{print $1}')"
+if [[ ! "${STORED_BIN}" =~ ^[0-9a-f]{64}$ || "${CURRENT_BIN_HASH}" != "${STORED_BIN}" ]]; then
     echo "Security Error: Engine binary provenance mismatch" >&2
     exit 1
 fi
 
-/usr/bin/clear 2>/dev/null || true
+if [[ -t 1 && "${MODE}" == "cli" && $# -eq 0 ]]; then
+    /usr/bin/clear 2>/dev/null || true
+fi
 "${BIN}" "$@"
-echo ""
-read -r -p "Press Enter to exit..." || true
-
+if [[ -t 0 && -t 1 && $# -eq 0 ]]; then
+    echo ""
+    read -r -p "Press Enter to exit..." || true
+fi
